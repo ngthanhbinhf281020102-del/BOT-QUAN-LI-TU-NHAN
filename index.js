@@ -1,80 +1,40 @@
-const {
-    Client,
-    GatewayIntentBits
-} = require("discord.js");
-
-const {
-    joinVoiceChannel,
-    VoiceConnectionStatus
-} = require("@discordjs/voice");
-
+const { Client, GatewayIntentBits, Events } = require("discord.js");
+const { joinVoiceChannel, VoiceConnectionStatus, entersState } = require("@discordjs/voice");
 const Database = require("better-sqlite3");
+const path = require("path");
 
-// ================================
-// CẤU HÌNH
-// ================================
+const {
+    TOKEN,
+    GUILD_ID,
+    CHANNEL_ID,
+    JAIL_ROLE_ID,
+    JAIL_LOG_CHANNEL_ID,
+    DB_PATH = path.join(__dirname, "roles.db")
+} = process.env;
 
-const TOKEN = process.env.TOKEN;
-const GUILD_ID = process.env.GUILD_ID;
-const CHANNEL_ID = process.env.CHANNEL_ID;
-const JAIL_ROLE_ID = process.env.JAIL_ROLE_ID;
-const JAIL_LOG_CHANNEL_ID = process.env.JAIL_LOG_CHANNEL_ID;
-
-// ================================
-// KIỂM TRA VARIABLES
-// ================================
-
-if (
-    !TOKEN ||
-    !GUILD_ID ||
-    !CHANNEL_ID ||
-    !JAIL_ROLE_ID ||
-    !JAIL_LOG_CHANNEL_ID
-) {
+if (!TOKEN || !GUILD_ID || !CHANNEL_ID || !JAIL_ROLE_ID || !JAIL_LOG_CHANNEL_ID) {
     console.error("❌ Thiếu Railway Variables.");
     process.exit(1);
 }
 
-// ================================
-// SQLITE
-// ================================
-
-const db = new Database("roles.db");
-
+const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
 
-console.log("✅ SQLite database đã sẵn sàng.");
-
-// ================================
-// BẢNG LƯU ROLE
-// ================================
-
-db.prepare(`
-CREATE TABLE IF NOT EXISTS saved_roles (
-    guild_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    role_ids TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (guild_id, user_id)
-)
-`).run();
-
-// ================================
-// BẢNG CHỐNG THÔNG BÁO TÙ TRÙNG
-// ================================
-
-db.prepare(`
-CREATE TABLE IF NOT EXISTS jail_notifications (
-    guild_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (guild_id, user_id)
-)
-`).run();
-
-// ================================
-// DISCORD CLIENT
-// ================================
+db.exec(`
+    CREATE TABLE IF NOT EXISTS saved_roles (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role_ids TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS jail_notifications (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    );
+`);
 
 const client = new Client({
     intents: [
@@ -84,59 +44,20 @@ const client = new Client({
     ]
 });
 
-// ================================
-// VOICE
-// ================================
-
 let connection = null;
 let reconnectTimer = null;
+let isReconnecting = false;
 
 function joinRoom() {
+    clearTimeout(reconnectTimer);
+    const guild = client.guilds.cache.get(GUILD_ID);
+    const channel = guild?.channels.cache.get(CHANNEL_ID);
 
-    const guild =
-        client.guilds.cache.get(GUILD_ID);
+    if (!guild) return console.log("❌ Không tìm thấy server.");
+    if (!channel) return console.log("❌ Không tìm thấy phòng thoại.");
+    if (!channel.isVoiceBased()) return console.log("❌ CHANNEL_ID không phải phòng thoại.");
 
-    if (!guild) {
-
-        console.log(
-            "❌ Không tìm thấy server."
-        );
-
-        return;
-    }
-
-    const channel =
-        guild.channels.cache.get(CHANNEL_ID);
-
-    if (!channel) {
-
-        console.log(
-            "❌ Không tìm thấy phòng thoại."
-        );
-
-        return;
-    }
-
-    if (!channel.isVoiceBased()) {
-
-        console.log(
-            "❌ CHANNEL_ID không phải phòng thoại."
-        );
-
-        return;
-    }
-
-    if (connection) {
-
-        try {
-
-            connection.destroy();
-
-        } catch {}
-
-        connection = null;
-    }
-
+    connection?.destroy();
     connection = joinVoiceChannel({
         channelId: channel.id,
         guildId: guild.id,
@@ -145,317 +66,109 @@ function joinRoom() {
         selfMute: false
     });
 
-    console.log(
-        `🎧 Đã vào phòng thoại: ${channel.name}`
-    );
+    console.log(`🎧 Đã vào phòng thoại: ${channel.name}`);
 
-    connection.on(
-        VoiceConnectionStatus.Ready,
-        () => {
+    connection.on(VoiceConnectionStatus.Ready, () => {
+        isReconnecting = false;
+        console.log("✅ Voice đã sẵn sàng.");
+    });
 
-            console.log(
-                "✅ Voice đã sẵn sàng."
-            );
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        if (isReconnecting) return;
+        isReconnecting = true;
+        console.log("⚠️ Mất kết nối voice.");
 
+        try {
+            await Promise.race([
+                entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+                entersState(connection, VoiceConnectionStatus.Connecting, 5000)
+            ]);
+            isReconnecting = false;
+            console.log("🔄 Voice đang tự kết nối lại...");
+        } catch {
+            reconnectTimer = setTimeout(() => {
+                isReconnecting = false;
+                console.log("🔄 Đang kết nối lại voice...");
+                joinRoom();
+            }, 5000);
         }
-    );
+    });
+}
 
-    connection.on(
-        VoiceConnectionStatus.Disconnected,
-        () => {
-
-            console.log(
-                "⚠️ Mất kết nối voice."
-            );
-
-            if (reconnectTimer) {
-
-                clearTimeout(
-                    reconnectTimer
-                );
-
-            }
-
-            reconnectTimer =
-                setTimeout(
-                    () => {
-
-                        console.log(
-                            "🔄 Đang kết nối lại voice..."
-                        );
-
-                        joinRoom();
-
-                    },
-                    5000
-                );
-
-        }
+function getManageableRoles(member, botPosition) {
+    return member.roles.cache.filter(
+        r => r.id !== member.guild.id && r.id !== JAIL_ROLE_ID && !r.managed && r.position < botPosition
     );
 }
 
-// ================================
-// LƯU ROLE
-// ================================
-
-function saveRoles(member) {
-
-    const roles =
-        member.roles.cache
-            .filter(
-                role =>
-                    role.id !== member.guild.id &&
-                    !role.managed
-            )
-            .map(
-                role =>
-                    role.id
-            );
-
+function saveRoleIds(guildId, userId, userTag, roleIds) {
     db.prepare(`
-        INSERT INTO saved_roles
-        (
-            guild_id,
-            user_id,
-            role_ids,
-            created_at
-        )
+        INSERT INTO saved_roles (guild_id, user_id, role_ids, created_at)
         VALUES (?, ?, ?, ?)
-
-        ON CONFLICT(guild_id, user_id)
-        DO UPDATE SET
+        ON CONFLICT(guild_id, user_id) DO UPDATE SET
             role_ids = excluded.role_ids,
             created_at = excluded.created_at
-    `).run(
-        member.guild.id,
-        member.id,
-        JSON.stringify(roles),
-        Date.now()
-    );
-
-    console.log(
-        `💾 Đã lưu ${roles.length} role của ${member.user.tag}.`
-    );
+    `).run(guildId, userId, JSON.stringify(roleIds), Date.now());
+    console.log(`💾 Đã lưu ${roleIds.length} role của ${userTag}.`);
 }
-
-// ================================
-// KHÔI PHỤC ROLE
-// ================================
 
 async function restoreRoles(member) {
-
-    const row =
-        db.prepare(`
-            SELECT role_ids
-            FROM saved_roles
-            WHERE guild_id = ?
-            AND user_id = ?
-        `).get(
-            member.guild.id,
-            member.id
-        );
-
-    if (!row) {
-
-        console.log(
-            `ℹ️ Không có role đã lưu cho ${member.user.tag}.`
-        );
-
-        return;
-    }
+    const row = db.prepare("SELECT role_ids FROM saved_roles WHERE guild_id = ? AND user_id = ?")
+        .get(member.guild.id, member.id);
+    if (!row) return console.log(`ℹ️ Không có role đã lưu cho ${member.user.tag}.`);
 
     let roleIds;
-
     try {
-
-        roleIds =
-            JSON.parse(
-                row.role_ids
-            );
-
+        roleIds = JSON.parse(row.role_ids);
+        if (!Array.isArray(roleIds)) throw new Error();
     } catch {
-
-        console.error(
-            "❌ Dữ liệu role bị lỗi."
-        );
-
-        return;
+        return console.error("❌ Dữ liệu role bị lỗi.");
     }
 
-    const botMember =
-        member.guild.members.me;
+    const botPosition = member.guild.members.me?.roles.highest.position;
+    if (botPosition == null) return console.error("❌ Không lấy được thông tin role của bot.");
 
-    if (!botMember) {
+    const validRoles = roleIds.filter(id => {
+        const r = member.guild.roles.cache.get(id);
+        return r && !r.managed && r.position < botPosition;
+    });
 
-        console.error(
-            "❌ Không lấy được thông tin role của bot."
-        );
-
-        return;
-    }
-
-    const botPosition =
-        botMember.roles.highest.position;
-
-    const validRoles =
-        roleIds.filter(
-            roleId => {
-
-                const role =
-                    member.guild.roles.cache.get(
-                        roleId
-                    );
-
-                return (
-                    role &&
-                    !role.managed &&
-                    role.position < botPosition
-                );
-
-            }
-        );
-
-    if (
-        validRoles.length === 0
-    ) {
-
-        console.log(
-            `⚠️ Không có role hợp lệ để khôi phục cho ${member.user.tag}.`
-        );
-
-        return;
+    if (!validRoles.length) {
+        db.prepare("DELETE FROM saved_roles WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
+        return console.log(`⚠️ Không có role hợp lệ để khôi phục cho ${member.user.tag}.`);
     }
 
     try {
-
-        await member.roles.add(
-            validRoles,
-            "TB ManagerBot: khôi phục role sau khi hết Tù"
-        );
-
-        console.log(
-            `♻️ Đã khôi phục ${validRoles.length} role cho ${member.user.tag}.`
-        );
-
-        db.prepare(`
-            DELETE FROM saved_roles
-            WHERE guild_id = ?
-            AND user_id = ?
-        `).run(
-            member.guild.id,
-            member.id
-        );
-
-        console.log(
-            `🗑️ Đã xóa dữ liệu role đã lưu của ${member.user.tag}.`
-        );
-
+        await member.roles.add(validRoles, "TB ManagerBot: khôi phục role sau khi hết Tù");
+        db.prepare("DELETE FROM saved_roles WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
+        console.log(`♻️ Đã khôi phục ${validRoles.length} role cho ${member.user.tag}.`);
     } catch (error) {
-
-        console.error(
-            "❌ Lỗi khôi phục role:",
-            error.message
-        );
-
-        console.log(
-            "💾 Dữ liệu role vẫn được giữ lại."
-        );
+        console.error("❌ Lỗi khôi phục role:", error.message);
     }
 }
-
-// ================================
-// KIỂM TRA ĐÃ THÔNG BÁO TÙ CHƯA
-// ================================
 
 function markJailNotification(member) {
-
-    const result =
-        db.prepare(`
-            INSERT OR IGNORE INTO jail_notifications
-            (
-                guild_id,
-                user_id,
-                created_at
-            )
-            VALUES (?, ?, ?)
-        `).run(
-            member.guild.id,
-            member.id,
-            Date.now()
-        );
-
-    return result.changes === 1;
+    const res = db.prepare("INSERT OR IGNORE INTO jail_notifications (guild_id, user_id, created_at) VALUES (?, ?, ?)")
+        .run(member.guild.id, member.id, Date.now());
+    return res.changes === 1;
 }
-
-// ================================
-// XÓA TRẠNG THÁI THÔNG BÁO TÙ
-// ================================
 
 function clearJailNotification(member) {
-
-    db.prepare(`
-        DELETE FROM jail_notifications
-        WHERE guild_id = ?
-        AND user_id = ?
-    `).run(
-        member.guild.id,
-        member.id
-    );
-
+    db.prepare("DELETE FROM jail_notifications WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
 }
-// ================================
-// THÔNG BÁO VÀO TÙ
-// ================================
 
 async function sendJailNotification(member) {
-
-    const shouldNotify =
-        markJailNotification(
-            member
-        );
-
-    if (!shouldNotify) {
-
-        console.log(
-            `⚠️ Bỏ qua thông báo Tù trùng cho ${member.user.tag}.`
-        );
-
-        return;
+    if (!markJailNotification(member)) {
+        return console.log(`⚠️ Bỏ qua thông báo Tù trùng cho ${member.user.tag}.`);
     }
 
-    const channel =
-        member.guild.channels.cache.get(
-            JAIL_LOG_CHANNEL_ID
-        );
-
-    if (!channel) {
-
-        console.log(
-            "❌ Không tìm thấy kênh thông báo Tù."
-        );
-
-        clearJailNotification(
-            member
-        );
-
-        return;
-    }
-
-    if (!channel.isTextBased()) {
-
-        console.log(
-            "❌ JAIL_LOG_CHANNEL_ID không phải kênh văn bản."
-        );
-
-        clearJailNotification(
-            member
-        );
-
-        return;
+    const channel = member.guild.channels.cache.get(JAIL_LOG_CHANNEL_ID);
+    if (!channel || !channel.isTextBased()) {
+        clearJailNotification(member);
+        return console.log("❌ Kênh thông báo Tù không hợp lệ.");
     }
 
     try {
-
         await channel.send(
 `╔══════════════════════╗
    📢 **THÔNG BÁO**   
@@ -468,279 +181,62 @@ async function sendJailNotification(member) {
 
 ╰┈➤ 🔔 Vui lòng tuân thủ nội quy máy chủ.`
         );
-
-        console.log(
-            `📢 Đã thông báo Tù cho ${member.user.tag}.`
-        );
-
+        console.log(`📢 Đã thông báo Tù cho ${member.user.tag}.`);
     } catch (error) {
-
-        console.error(
-            "❌ Lỗi gửi thông báo:",
-            error.message
-        );
-
-        clearJailNotification(
-            member
-        );
+        clearJailNotification(member);
+        console.error("❌ Lỗi gửi thông báo:", error.message);
     }
 }
 
-// ================================
-// THEO DÕI ROLE TÙ
-// ================================
+client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
+    const oldJail = oldMember.roles.cache.has(JAIL_ROLE_ID);
+    const newJail = newMember.roles.cache.has(JAIL_ROLE_ID);
 
-client.on(
-    "guildMemberUpdate",
-    async (
-        oldMember,
-        newMember
-    ) => {
+    console.log(`🔎 guildMemberUpdate | PID=${process.pid} | ${newMember.user.tag} | oldJail=${oldJail} | newJail=${newJail}`);
 
-        const oldJail =
-            oldMember.roles.cache.has(
-                JAIL_ROLE_ID
-            );
+    if (!oldJail && newJail) {
+        console.log(`🔒 ${newMember.user.tag} đã vào Tù.`);
+        const botPosition = newMember.guild.members.me?.roles.highest.position;
+        if (botPosition == null) return console.error("❌ Không lấy được thông tin role của bot.");
 
-        const newJail =
-            newMember.roles.cache.has(
-                JAIL_ROLE_ID
-            );
+        const rolesToRemove = getManageableRoles(newMember, botPosition);
+        const roleIds = rolesToRemove.map(r => r.id);
 
-        console.log(
-            `🔎 guildMemberUpdate | PID=${process.pid} | ${newMember.user.tag} | oldJail=${oldJail} | newJail=${newJail}`
-        );
-
-        // ==========================
-        // VÀO TÙ
-        // ==========================
-
-        if (
-            !oldJail &&
-            newJail
-        ) {
-
-            console.log(
-                `🔒 ${newMember.user.tag} đã vào Tù.`
-            );
-
-            // ==========================
-            // LƯU ROLE CŨ
-            // ==========================
-
-            saveRoles(
-                oldMember
-            );
-
-            // ==========================
-            // LẤY BOT MEMBER
-            // ==========================
-
-            const botMember =
-                newMember.guild.members.me;
-
-            if (!botMember) {
-
-                console.error(
-                    "❌ Không lấy được thông tin role của bot."
-                );
-
-                return;
+        if (roleIds.length) {
+            saveRoleIds(newMember.guild.id, newMember.id, newMember.user.tag, roleIds);
+            try {
+                await newMember.roles.remove(rolesToRemove, "TB ManagerBot: đưa thành viên vào Tù");
+                console.log(`🔒 Đã xóa ${rolesToRemove.size} role của ${newMember.user.tag}.`);
+            } catch (error) {
+                console.error("❌ Lỗi xóa role:", error.message);
             }
-
-            // ==========================
-            // VỊ TRÍ ROLE BOT
-            // ==========================
-
-            const botPosition =
-                botMember.roles.highest.position;
-
-            // ==========================
-            // TÌM ROLE CẦN XÓA
-            // ==========================
-
-            const rolesToRemove =
-                newMember.roles.cache.filter(
-                    role =>
-                        role.id !== newMember.guild.id &&
-                        role.id !== JAIL_ROLE_ID &&
-                        !role.managed &&
-                        role.position < botPosition
-                );
-
-            // ==========================
-            // XÓA ROLE CŨ
-            // ==========================
-
-            if (
-                rolesToRemove.size > 0
-            ) {
-
-                try {
-
-                    await newMember.roles.remove(
-                        rolesToRemove,
-                        "TB ManagerBot: đưa thành viên vào Tù"
-                    );
-
-                    console.log(
-                        `🔒 Đã xóa ${rolesToRemove.size} role của ${newMember.user.tag}.`
-                    );
-
-                } catch (error) {
-
-                    console.error(
-                        "❌ Lỗi xóa role:",
-                        error.message
-                    );
-                }
-            }
-
-            // ==========================
-            // GỬI THÔNG BÁO
-            // ==========================
-
-            await sendJailNotification(
-                newMember
-            );
         }
 
-        // ==========================
-        // RA TÙ
-        // ==========================
-
-        if (
-            oldJail &&
-            !newJail
-        ) {
-
-            console.log(
-                `🔓 ${newMember.user.tag} đã hết Tù.`
-            );
-
-            // ==========================
-            // RESET CHỐNG TRÙNG
-            // ==========================
-
-            clearJailNotification(
-                newMember
-            );
-
-            // ==========================
-            // KHÔI PHỤC ROLE
-            // ==========================
-
-            await restoreRoles(
-                newMember
-            );
-        }
+        await sendJailNotification(newMember);
     }
-);
 
-// ================================
-// BOT ONLINE
-// ================================
-
-client.once(
-    "ready",
-    () => {
-
-        console.log(
-            "================================"
-        );
-
-        console.log(
-            `🤖 Bot: ${client.user.tag}`
-        );
-
-        console.log(
-            "🤖 TB ManagerBot đã online."
-        );
-
-        console.log(
-            `🆔 PID: ${process.pid}`
-        );
-
-        console.log(
-            `🏠 GUILD_ID: ${GUILD_ID}`
-        );
-
-        console.log(
-            `🎧 CHANNEL_ID: ${CHANNEL_ID}`
-        );
-
-        console.log(
-            `🔒 JAIL_ROLE_ID: ${JAIL_ROLE_ID}`
-        );
-
-        console.log(
-            `📢 JAIL_LOG_CHANNEL_ID: ${JAIL_LOG_CHANNEL_ID}`
-        );
-
-        console.log(
-            "================================"
-        );
-
-        // ==========================
-        // TỰ VÀO VOICE
-        // ==========================
-
-        joinRoom();
+    if (oldJail && !newJail) {
+        console.log(`🔓 ${newMember.user.tag} đã hết Tù.`);
+        clearJailNotification(newMember);
+        await restoreRoles(newMember);
     }
-);
+});
 
-// ================================
-// DISCORD ERROR
-// ================================
+client.once(Events.ClientReady, () => {
+    console.log("================================");
+    console.log(`🤖 Bot: ${client.user.tag}`);
+    console.log("🤖 TB ManagerBot đã online.");
+    console.log(`🆔 PID: ${process.pid}`);
+    console.log(`🏠 GUILD_ID: ${GUILD_ID}`);
+    console.log(`🎧 CHANNEL_ID: ${CHANNEL_ID}`);
+    console.log(`🔒 JAIL_ROLE_ID: ${JAIL_ROLE_ID}`);
+    console.log(`📢 JAIL_LOG_CHANNEL_ID: ${JAIL_LOG_CHANNEL_ID}`);
+    console.log("================================");
+    joinRoom();
+});
 
-client.on(
-    "error",
-    error => {
+client.on(Events.Error, err => console.error("❌ Discord Error:", err));
+process.on("unhandledRejection", err => console.error("❌ Unhandled Rejection:", err));
+process.on("uncaughtException", err => console.error("❌ Uncaught Exception:", err));
 
-        console.error(
-            "❌ Discord Error:",
-            error
-        );
-
-    }
-);
-
-// ================================
-// UNHANDLED REJECTION
-// ================================
-
-process.on(
-    "unhandledRejection",
-    error => {
-
-        console.error(
-            "❌ Unhandled Rejection:",
-            error
-        );
-
-    }
-);
-
-// ================================
-// UNCAUGHT EXCEPTION
-// ================================
-
-process.on(
-    "uncaughtException",
-    error => {
-
-        console.error(
-            "❌ Uncaught Exception:",
-            error
-        );
-
-    }
-);
-
-// ================================
-// LOGIN
-// ================================
-
-client.login(
-    TOKEN
-);
+client.login(TOKEN);
